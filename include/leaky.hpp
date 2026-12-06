@@ -3,7 +3,7 @@
 
 class LeakyReclaimer final : public Reclaimer {
 public:
-    void register_thread(std::size_t) override {}
+    void register_thread(std::size_t, std::size_t) override {}
     void unregister_thread(std::size_t) override {}
     void op_begin(std::size_t) override {}
     void op_end(std::size_t) override {}

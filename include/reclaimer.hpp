@@ -9,7 +9,7 @@ struct Node;
 class Reclaimer {
 public:
     virtual ~Reclaimer() = default;
-    virtual void register_thread(std::size_t thread_id) = 0;
+    virtual void register_thread(std::size_t thread_id, std::size_t num) = 0;
     virtual void unregister_thread(std::size_t thread_id) = 0;
     virtual void op_begin(std::size_t thread_id) = 0;
     virtual void op_end(std::size_t thread_id) = 0;
