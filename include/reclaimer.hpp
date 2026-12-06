@@ -11,11 +11,11 @@ public:
     virtual ~Reclaimer() = default;
     virtual void register_thread(std::size_t thread_id) = 0;
     virtual void unregister_thread(std::size_t thread_id) = 0;
-    virtual void enter(std::size_t thread_id) = 0;
-    virtual void exit(std::size_t thread_id) = 0;
+    virtual void op_begin(std::size_t thread_id) = 0;
+    virtual void op_end(std::size_t thread_id) = 0;
     // Protect and validate a tagged link; caller must validate traversal adjacency.
-    virtual std::uintptr_t protect(std::size_t thread_id, std::size_t slot,
+    virtual std::uintptr_t try_reserve(std::size_t thread_id, std::size_t slot,
                                    const std::atomic<std::uintptr_t>& link) = 0;
-    virtual void clear(std::size_t thread_id, std::size_t slot) = 0;
-    virtual void retire(std::size_t thread_id, Node* node) = 0;
+    virtual void unreserve(std::size_t thread_id, std::size_t slot) = 0;
+    virtual void sched_for_reclaim(std::size_t thread_id, Node* node) = 0;
 };
