@@ -47,8 +47,8 @@ public:
     void sched_for_reclaim(std::size_t thread_id, Node *node) override;
     // Call only after every worker has stopped accessing the list.
     void drain();
-    std::size_t retired_count() const { return retired_.load(); }
-    std::size_t reclaimed_count() const { return reclaimed_.load(); }
-    std::size_t unreclaimed_count() const { return outstanding_.load(); }
-    std::size_t peak_unreclaimed() const { return peak_.load(); }
+    std::size_t retired_count() const override { return retired_.load(); }
+    std::size_t reclaimed_count() const override { return reclaimed_.load(); }
+    std::size_t unreclaimed_count() const override { return outstanding_.load(); }
+    std::size_t peak_unreclaimed() const override { return peak_.load(); }
 };
