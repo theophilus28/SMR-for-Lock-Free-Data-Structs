@@ -15,7 +15,7 @@ public:
     bool contains(int key, std::size_t tid);
 
 private:
-    struct Window { Node* pred; Node* curr; };
+    struct Window { Node* pred; Node* curr; std::size_t pred_slot; std::size_t curr_slot; };
     Window find(int key, std::size_t tid);
     Reclaimer& reclaimer_;
     Node* head_;

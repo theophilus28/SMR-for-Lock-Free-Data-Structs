@@ -7,6 +7,7 @@ find_package(Threads REQUIRED)
 add_library(smr
     src/harris_michael.cpp
     src/epoch_based.cpp
+    src/hazard_pointer.cpp
 )
 target_include_directories(smr PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(smr PUBLIC Threads::Threads)
@@ -28,3 +29,7 @@ add_executable(test_ebr
 target_link_libraries(test_ebr PRIVATE smr)
 add_test(NAME test_ebr COMMAND test_ebr)
 set_tests_properties(test_ebr PROPERTIES TIMEOUT 30)
+add_executable(test_hp tests/test_hp.cpp)
+target_link_libraries(test_hp PRIVATE smr)
+add_test(NAME hp_test COMMAND test_hp)
+set_tests_properties(hp_test PROPERTIES TIMEOUT 60)
