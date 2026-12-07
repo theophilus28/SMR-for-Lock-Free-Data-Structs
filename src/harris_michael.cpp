@@ -2,30 +2,35 @@
 #include <limits>
 #include <stdexcept>
 
-namespace {
-constexpr std::size_t kPredSlot = 0;
-constexpr std::size_t kCurrSlot = 1;
-constexpr std::size_t kSuccSlot = 2;
-constexpr std::size_t kRequiredSlots = 3;
+namespace
+{
+    constexpr std::size_t kPredSlot = 0;
+    constexpr std::size_t kCurrSlot = 1;
+    constexpr std::size_t kSuccSlot = 2;
+    constexpr std::size_t kRequiredSlots = 3;
 }
 
-HarrisMichaelList::HarrisMichaelList(Reclaimer& r) : reclaimer_(r) {
+HarrisMichaelList::HarrisMichaelList(Reclaimer &r) : reclaimer_(r)
+{
     tail_ = new Node(std::numeric_limits<int>::max());
     head_ = new Node(std::numeric_limits<int>::min());
     head_->next.store(tagged::raw(tail_), std::memory_order_relaxed);
 }
 
-HarrisMichaelList::~HarrisMichaelList() {
+HarrisMichaelList::~HarrisMichaelList()
+{
     // The caller must stop all workers before destroying the list.
-    Node* n = head_;
-    while (n) {
-        Node* next = tagged::ptr(n->next.load(std::memory_order_relaxed));
+    Node *n = head_;
+    while (n)
+    {
+        Node *next = tagged::ptr(n->next.load(std::memory_order_relaxed));
         delete n;
         n = next;
     }
 }
 
-HarrisMichaelList::Window HarrisMichaelList::find(int key, std::size_t tid) {
+HarrisMichaelList::Window HarrisMichaelList::find(int key, std::size_t tid)
+{
     // Three rotating hazard slots protect pred, curr, and succ.  EBR and
     // the leaky reclaimer ignore the slots, but share this traversal.
 retry:
@@ -33,27 +38,29 @@ retry:
     reclaimer_.unreserve(tid, 1);
     reclaimer_.unreserve(tid, 2);
 
-    Node* pred = head_;                 // Sentinel is never reclaimed.
+    Node *pred = head_; // Sentinel is never reclaimed.
     std::size_t pred_slot = kPredSlot;
     std::size_t curr_slot = kCurrSlot;
     std::size_t succ_slot = kSuccSlot;
 
     auto first = reclaimer_.try_reserve(tid, curr_slot, pred->next);
-    Node* curr = tagged::ptr(first);
+    Node *curr = tagged::ptr(first);
 
-    for (;;) {
+    for (;;)
+    {
         // curr is protected before its next link is read.  try_reserve
         // publishes succ and validates the tagged link.
         const std::uintptr_t succ_link =
             reclaimer_.try_reserve(tid, succ_slot, curr->next);
-        Node* succ = tagged::ptr(succ_link);
+        Node *succ = tagged::ptr(succ_link);
 
         // Confirm that pred is still the predecessor of curr.  This also
         // detects a logically deleted predecessor (its next link is marked).
         if (pred->next.load(std::memory_order_seq_cst) != tagged::raw(curr))
             goto retry;
 
-        if (tagged::marked(succ_link)) {
+        if (tagged::marked(succ_link))
+        {
             // Harris-Michael helping: physically unlink a logically deleted
             // curr.  Only the thread whose CAS succeeds retires the node.
             auto expected = tagged::raw(curr);
@@ -87,19 +94,22 @@ retry:
     }
 }
 
-bool HarrisMichaelList::insert(int key, std::size_t tid) {
+bool HarrisMichaelList::insert(int key, std::size_t tid)
+{
     if (key == std::numeric_limits<int>::min() || key == std::numeric_limits<int>::max())
         throw std::invalid_argument("sentinel key");
 
     reclaimer_.op_begin(tid);
-    Node* fresh = new Node(key);
+    Node *fresh = new Node(key);
 
-    for (;;) {
+    for (;;)
+    {
         const Window window = find(key, tid);
-        Node* pred = window.pred;
-        Node* curr = window.curr;
+        Node *pred = window.pred;
+        Node *curr = window.curr;
 
-        if (curr->key == key) {
+        if (curr->key == key)
+        {
             delete fresh;
             reclaimer_.op_end(tid);
             return false;
@@ -109,7 +119,8 @@ bool HarrisMichaelList::insert(int key, std::size_t tid) {
         auto expected = tagged::raw(curr);
         if (pred->next.compare_exchange_strong(
                 expected, tagged::raw(fresh),
-                std::memory_order_seq_cst, std::memory_order_seq_cst)) {
+                std::memory_order_seq_cst, std::memory_order_seq_cst))
+        {
             reclaimer_.op_end(tid);
             return true;
         }
@@ -117,17 +128,20 @@ bool HarrisMichaelList::insert(int key, std::size_t tid) {
     }
 }
 
-bool HarrisMichaelList::remove(int key, std::size_t tid) {
+bool HarrisMichaelList::remove(int key, std::size_t tid)
+{
     if (key == std::numeric_limits<int>::min() || key == std::numeric_limits<int>::max())
         return false;
 
     reclaimer_.op_begin(tid);
-    for (;;) {
+    for (;;)
+    {
         const Window window = find(key, tid);
-        Node* pred = window.pred;
-        Node* curr = window.curr;
+        Node *pred = window.pred;
+        Node *curr = window.curr;
 
-        if (curr->key != key) {
+        if (curr->key != key)
+        {
             reclaimer_.op_end(tid);
             return false;
         }
@@ -155,38 +169,22 @@ bool HarrisMichaelList::remove(int key, std::size_t tid) {
     }
 }
 
-bool HarrisMichaelList::contains(int key, std::size_t tid) {
+bool HarrisMichaelList::contains(
+    int key, std::size_t tid)
+{
     if (key == std::numeric_limits<int>::min() ||
-        key == std::numeric_limits<int>::max()) {
+        key == std::numeric_limits<int>::max())
+    {
         return false;
     }
 
     reclaimer_.op_begin(tid);
 
-    Node* curr = head_;
+    const Window window = find(key, tid);
 
-    // Protect the first node.
-    std::uintptr_t link =
-        reclaimer_.try_reserve(tid, 0, curr->next);
-
-    curr = tagged::ptr(link);
-
-    while (curr->key < key) {
-        // Protect the successor before advancing.
-        link = reclaimer_.try_reserve(tid, 1, curr->next);
-
-        Node* succ = tagged::ptr(link);
-
-        // Rotate hazard slots.
-        reclaimer_.unreserve(tid, 0);
-        curr = succ;
-
-        // The next iteration will protect curr's successor.
-        link = reclaimer_.try_reserve(tid, 0, curr->next);
-    }
-
-    bool found = (curr->key == key && !tagged::marked(link));
+    const bool found = window.curr->key == key;
 
     reclaimer_.op_end(tid);
+
     return found;
 }
