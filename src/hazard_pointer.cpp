@@ -91,6 +91,12 @@ void HPReclaimer::sched_for_reclaim(std::size_t tid, Node* node) {
         throw std::logic_error("Thread not registered");
     if (!node) return;
     contexts[tid]->pending_reclaims.push_back(node);
+    retired_.fetch_add(1);
+    const std::size_t current = outstanding_.fetch_add(1) + 1;
+    std::size_t peak = peak_.load();
+    while (current > peak &&
+           !peak_.compare_exchange_weak(peak, current)) {
+    }
     if (contexts[tid]->pending_reclaims.size() >= 32)
         reclaim_pending(tid);
 }
@@ -119,6 +125,8 @@ void HPReclaimer::reclaim_pending(std::size_t tid) {
             ++it;
         } else {
             delete *it;
+            reclaimed_.fetch_add(1);
+            outstanding_.fetch_sub(1);
             it = pending.erase(it);
         }
     }

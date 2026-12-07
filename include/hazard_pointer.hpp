@@ -1,5 +1,6 @@
 #pragma once
 #include "reclaimer.hpp"
+#include "node.hpp"
 
 #include <vector>
 #include <memory>
@@ -22,6 +23,11 @@ private:
     void wait_until_unreserved(Node* node);
     void reclaim_pending(std::size_t thread_id);
 
+    std::atomic<std::size_t> retired_{0};
+    std::atomic<std::size_t> reclaimed_{0};
+    std::atomic<std::size_t> outstanding_{0};
+    std::atomic<std::size_t> peak_{0};
+
 
 public:
     explicit HPReclaimer(std::size_t max_threads);
@@ -35,4 +41,20 @@ public:
                            const std::atomic<std::uintptr_t>& link) override;
     void unreserve(std::size_t, std::size_t) override;
     void sched_for_reclaim(std::size_t, Node*) override;
+
+    std::size_t retired_count() const {
+        return retired_.load();
+    }
+
+    std::size_t reclaimed_count() const {
+        return reclaimed_.load();
+    }
+
+    std::size_t unreclaimed_count() const {
+        return outstanding_.load();
+    }
+
+    std::size_t peak_unreclaimed() const {
+        return peak_.load();
+    }
 };
