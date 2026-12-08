@@ -1,222 +1,379 @@
+#include "epoch_based.hpp"
 #include "harris_michael.hpp"
 #include "hazard_pointer.hpp"
-#include "leaky.hpp"
 
 #include <atomic>
 #include <cassert>
 #include <iostream>
+#include <limits>
+#include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
-// --------------------------------------------------
-// LeakyReclaimer tests
-// --------------------------------------------------
+namespace {
 
-void test_leaky_basic()
+constexpr std::size_t kHPRequiredSlots = 3;
+
+// --------------------------------------------------
+// 1. Basic & Edge-Case Correctness
+// --------------------------------------------------
+template <typename ReclaimerType>
+void test_basic_and_edge_cases(const std::string& scheme_name, ReclaimerType& reclaimer)
 {
-    LeakyReclaimer r;
-    HarrisMichaelList list(r);
+    HarrisMichaelList list(reclaimer);
+    reclaimer.register_thread(0, kHPRequiredSlots);
 
-    r.register_thread(0, 2);
+    // Empty list lookups and removals
+    assert(!list.contains(10, 0));
+    assert(!list.remove(10, 0));
 
+    // Sentinel boundary keys
+    bool threw_min = false;
+    try {
+        list.insert(std::numeric_limits<int>::min(), 0);
+    } catch (const std::invalid_argument&) {
+        threw_min = true;
+    }
+    assert(threw_min);
+    assert(!list.contains(std::numeric_limits<int>::min(), 0));
+    assert(!list.remove(std::numeric_limits<int>::max(), 0));
+
+    // Insert, duplicate reject, contains, remove
     assert(list.insert(10, 0));
     assert(!list.insert(10, 0));
     assert(list.contains(10, 0));
     assert(list.remove(10, 0));
+    assert(!list.remove(10, 0));
     assert(!list.contains(10, 0));
 
-    r.unregister_thread(0);
-
-    std::cout << "PASS: Leaky basic operations\n";
-}
-
-void test_leaky_concurrent_inserts()
-{
-    constexpr int N = 4;
-    constexpr int PER = 1000;
-
-    LeakyReclaimer r;
-    HarrisMichaelList list(r);
-    std::vector<std::thread> threads;
-
-    for (int tid = 0; tid < N; ++tid)
-    {
-        threads.emplace_back([&, tid]
-        {
-            r.register_thread(tid, 2);
-
-            for (int i = 0; i < PER; ++i)
-            {
-                int key = 100 + tid * PER + i;
-                assert(list.insert(key, tid));
-            }
-
-            r.unregister_thread(tid);
-        });
+    // Out-of-order inserts and selective removals
+    for (int k : {50, 20, 40, 10, 30}) {
+        assert(list.insert(k, 0));
     }
 
-    for (auto& thread : threads)
-        thread.join();
-
-    r.register_thread(0, 2);
-
-    for (int i = 100; i < 100 + N * PER; ++i)
-        assert(list.contains(i, 0));
-
-    r.unregister_thread(0);
-
-    std::cout << "PASS: Leaky concurrent inserts\n";
-}
-
-void test_leaky_statistics()
-{
-    LeakyReclaimer r;
-    HarrisMichaelList list(r);
-
-    r.register_thread(0, 3);
-
-    for (int i = 0; i < 100; ++i)
-        list.insert(i, 0);
-
-    for (int i = 0; i < 100; ++i)
-        list.remove(i, 0);
-
-    if (r.retired_count() != 100 ||
-        r.reclaimed_count() != 0 ||
-        r.unreclaimed_count() != 100 ||
-        r.peak_unreclaimed() != 100)
-    {
-        throw std::runtime_error("Leaky statistics test failed");
-    }
-
-    r.unregister_thread(0);
-
-    std::cout << "PASS: Leaky statistics\n";
-}
-
-// --------------------------------------------------
-// HPReclaimer tests
-// --------------------------------------------------
-
-void test_hp_basic()
-{
-    HPReclaimer r(1);
-    HarrisMichaelList list(r);
-
-    r.register_thread(0, 3);
-
-    assert(list.insert(10, 0));
-    assert(!list.insert(10, 0));
-    assert(list.contains(10, 0));
     assert(list.remove(10, 0));
+    assert(list.remove(30, 0));
+    assert(list.remove(50, 0));
+
     assert(!list.contains(10, 0));
+    assert(list.contains(20, 0));
+    assert(!list.contains(30, 0));
+    assert(list.contains(40, 0));
+    assert(!list.contains(50, 0));
 
-    r.unregister_thread(0);
+    assert(list.remove(20, 0));
+    assert(list.remove(40, 0));
+    assert(!list.contains(20, 0));
 
-    std::cout << "PASS: HP basic operations\n";
+    reclaimer.unregister_thread(0);
+    std::cout << "PASS [HarrisMichael + " << scheme_name << "]: Basic & edge cases\n";
 }
 
-void test_hp_concurrent_inserts()
+// --------------------------------------------------
+// 2. Concurrent Disjoint Insert & Remove
+// --------------------------------------------------
+template <typename ReclaimerType>
+void test_concurrent_disjoint(const std::string& scheme_name,
+                             ReclaimerType& reclaimer,
+                             std::size_t num_threads)
 {
-    constexpr std::size_t N = 4;
-    constexpr int PER = 1000;
+    constexpr int kPerThread = 1000;
+    HarrisMichaelList list(reclaimer);
 
-    HPReclaimer r(N);
-    HarrisMichaelList list(r);
-
-    // Register every context before starting concurrent operations.
-    for (std::size_t tid = 0; tid < N; ++tid)
-        r.register_thread(tid, 3);
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+        reclaimer.register_thread(tid, kHPRequiredSlots);
+    }
 
     std::vector<std::thread> threads;
-    std::atomic<bool> inserts_ok{true};
+    std::atomic<bool> ok{true};
 
-    for (std::size_t tid = 0; tid < N; ++tid)
-    {
-        threads.emplace_back([&, tid]
-        {
-            for (int i = 0; i < PER; ++i)
-            {
-                int key = 100 + static_cast<int>(tid) * PER + i;
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+        threads.emplace_back([&, tid] {
+            for (int i = 0; i < kPerThread; ++i) {
+                int key = 100 + static_cast<int>(tid) * kPerThread + i;
+                if (!list.insert(key, tid)) {
+                    ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    threads.clear();
+    assert(ok.load());
 
-                if (!list.insert(key, tid))
-                    inserts_ok.store(false);
+    for (int k = 100; k < 100 + static_cast<int>(num_threads) * kPerThread; ++k) {
+        assert(list.contains(k, 0));
+    }
+
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+        threads.emplace_back([&, tid] {
+            for (int i = 0; i < kPerThread; ++i) {
+                int key = 100 + static_cast<int>(tid) * kPerThread + i;
+                if (!list.remove(key, tid)) {
+                    ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    assert(ok.load());
+
+    for (int k = 100; k < 100 + static_cast<int>(num_threads) * kPerThread; ++k) {
+        assert(!list.contains(k, 0));
+    }
+
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+        reclaimer.unregister_thread(tid);
+    }
+
+    std::cout << "PASS [HarrisMichael + " << scheme_name << "]: Concurrent disjoint insert/remove\n";
+}
+
+// --------------------------------------------------
+// 3. Contended Mixed Workloads (Read / Balanced / Write)
+// --------------------------------------------------
+template <typename ReclaimerType>
+void test_workload_mix(const std::string& scheme_name,
+                       const std::string& mix_label,
+                       ReclaimerType& reclaimer,
+                       std::size_t num_threads,
+                       int read_pct,
+                       int insert_pct)
+{
+    constexpr int kOpsPerThread = 3000;
+    constexpr int kKeySpace = 256;
+    HarrisMichaelList list(reclaimer);
+
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+        reclaimer.register_thread(tid, kHPRequiredSlots);
+    }
+
+    for (int k = 0; k < kKeySpace; k += 2) {
+        list.insert(k, 0);
+    }
+
+    std::vector<std::atomic<int>> key_balance(kKeySpace);
+    for (int k = 0; k < kKeySpace; ++k) {
+        key_balance[k].store((k % 2 == 0) ? 1 : 0, std::memory_order_relaxed);
+    }
+
+    std::vector<std::thread> threads;
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+        threads.emplace_back([&, tid] {
+            std::mt19937 rng(static_cast<unsigned>(4242 + tid * 131));
+            std::uniform_int_distribution<int> op_dist(0, 99);
+            std::uniform_int_distribution<int> key_dist(0, kKeySpace - 1);
+
+            for (int i = 0; i < kOpsPerThread; ++i) {
+                int op = op_dist(rng);
+                int key = key_dist(rng);
+
+                if (op < read_pct) {
+                    (void)list.contains(key, tid);
+                } else if (op < read_pct + insert_pct) {
+                    if (list.insert(key, tid)) {
+                        key_balance[key].fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    if (list.remove(key, tid)) {
+                        key_balance[key].fetch_sub(1, std::memory_order_relaxed);
+                    }
+                }
             }
         });
     }
 
-    for (auto& thread : threads)
-        thread.join();
+    for (auto& t : threads) {
+        t.join();
+    }
 
-    assert(inserts_ok.load());
+    for (int k = 0; k < kKeySpace; ++k) {
+        int bal = key_balance[k].load();
+        assert(bal == 0 || bal == 1);
+        assert(list.contains(k, 0) == (bal == 1));
+    }
 
-    // Verify all inserted keys.
-    for (int i = 100; i < 100 + static_cast<int>(N) * PER; ++i)
-        assert(list.contains(i, 0));
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+        reclaimer.unregister_thread(tid);
+    }
 
-    for (std::size_t tid = 0; tid < N; ++tid)
-        r.unregister_thread(tid);
-
-    std::cout << "PASS: HP concurrent inserts\n";
+    std::cout << "PASS [HarrisMichael + " << scheme_name << "]: " << mix_label << "\n";
 }
 
-void test_hp_concurrent_stress()
+// --------------------------------------------------
+// 4. Stalled-Thread Robustness Check
+// --------------------------------------------------
+void test_hp_stalled_thread()
 {
-    constexpr std::size_t N = 4;
+    constexpr std::size_t kNumThreads = 4;
+    constexpr int kChurnIters = 1500;
 
-    HPReclaimer r(N);
-    HarrisMichaelList list(r);
+    HPReclaimer hp(kNumThreads);
+    HarrisMichaelList list(hp);
 
-    // Register before starting workers so the context table
-    // is not being modified while other threads scan reservations.
-    for (std::size_t tid = 0; tid < N; ++tid)
-        r.register_thread(tid, 3);
+    for (std::size_t tid = 0; tid < kNumThreads; ++tid) {
+        hp.register_thread(tid, kHPRequiredSlots);
+    }
 
-    std::vector<std::thread> threads;
+    // Stall thread 0 inside an active operation holding a hazard pointer
+    hp.op_begin(0);
+    auto* pinned_node = new Node(9999);
+    std::atomic<std::uintptr_t> link{tagged::raw(pinned_node)};
+    (void)hp.try_reserve(0, 0, link);
 
-    for (std::size_t tid = 0; tid < N; ++tid)
-    {
-        threads.emplace_back([&, tid]
-        {
-            for (int i = 0; i < 3000; ++i)
-            {
-                int key =
-                    (i * 17 + static_cast<int>(tid) * 101) % 500;
-
+    std::vector<std::thread> workers;
+    for (std::size_t tid = 1; tid < kNumThreads; ++tid) {
+        workers.emplace_back([&, tid] {
+            for (int i = 0; i < kChurnIters; ++i) {
+                int key = 2000 + static_cast<int>(tid) * kChurnIters + i;
                 list.insert(key, tid);
-                list.contains(key, tid);
-
-                if (i % 3 == 0)
-                    list.remove(key, tid);
+                list.remove(key, tid);
             }
         });
     }
+    for (auto& w : workers) {
+        w.join();
+    }
 
-    for (auto& thread : threads)
-        thread.join();
+    const std::size_t retired = hp.retired_count();
+    const std::size_t unreclaimed = hp.unreclaimed_count();
+    assert(retired == (kNumThreads - 1) * kChurnIters);
+    // HP flushes pending reclaims periodically, keeping unreclaimed nodes bounded
+    assert(unreclaimed <= kNumThreads * 32 + 1);
 
-    for (std::size_t tid = 0; tid < N; ++tid)
-        r.unregister_thread(tid);
+    hp.unreserve(0, 0);
+    hp.op_end(0);
+    delete pinned_node;
 
-    std::cout << "PASS: HP concurrent stress test\n";
+    for (std::size_t tid = 0; tid < kNumThreads; ++tid) {
+        hp.unregister_thread(tid);
+    }
+
+    assert(hp.unreclaimed_count() == 0);
+    std::cout << "PASS [HarrisMichael + HP]: Stalled-thread bounded reclamation\n";
 }
 
-// --------------------------------------------------
-// Main
-// --------------------------------------------------
+void test_ebr_stalled_thread()
+{
+    constexpr std::size_t kNumThreads = 4;
+    constexpr int kChurnIters = 1500;
+
+    EBRReclaimer ebr(kNumThreads);
+    HarrisMichaelList list(ebr);
+
+    for (std::size_t tid = 0; tid < kNumThreads; ++tid) {
+        ebr.register_thread(tid, kHPRequiredSlots);
+    }
+
+    // Stall thread 0 in an active epoch
+    ebr.op_begin(0);
+
+    std::vector<std::thread> workers;
+    for (std::size_t tid = 1; tid < kNumThreads; ++tid) {
+        workers.emplace_back([&, tid] {
+            for (int i = 0; i < kChurnIters; ++i) {
+                int key = 2000 + static_cast<int>(tid) * kChurnIters + i;
+                list.insert(key, tid);
+                list.remove(key, tid);
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+
+    const std::size_t retired = ebr.retired_count();
+    assert(retired == (kNumThreads - 1) * kChurnIters);
+    // While thread 0 stays in its active epoch, EBR cannot reclaim retired batches
+    assert(ebr.unreclaimed_count() == retired);
+
+    ebr.op_end(0);
+    for (std::size_t tid = 0; tid < kNumThreads; ++tid) {
+        ebr.unregister_thread(tid);
+    }
+    ebr.drain();
+
+    assert(ebr.unreclaimed_count() == 0);
+    assert(ebr.reclaimed_count() == retired);
+    std::cout << "PASS [HarrisMichael + EBR]: Stalled-thread blocks until quiescent drain\n";
+}
+
+void run_hp_tests()
+{
+    constexpr std::size_t kThreads = 4;
+
+    {
+        HPReclaimer hp(kThreads);
+        test_basic_and_edge_cases("HP", hp);
+    }
+    {
+        HPReclaimer hp(kThreads);
+        test_concurrent_disjoint("HP", hp, kThreads);
+        assert(hp.unreclaimed_count() == 0);
+    }
+    {
+        HPReclaimer hp(kThreads);
+        test_workload_mix("HP", "Read-heavy (90/5/5)", hp, kThreads, 90, 5);
+    }
+    {
+        HPReclaimer hp(kThreads);
+        test_workload_mix("HP", "Balanced (50/25/25)", hp, kThreads, 50, 25);
+    }
+    {
+        HPReclaimer hp(kThreads);
+        test_workload_mix("HP", "Write-heavy (10/45/45)", hp, kThreads, 10, 45);
+    }
+
+    test_hp_stalled_thread();
+}
+
+void run_ebr_tests()
+{
+    constexpr std::size_t kThreads = 4;
+
+    {
+        EBRReclaimer ebr(kThreads);
+        test_basic_and_edge_cases("EBR", ebr);
+        ebr.drain();
+    }
+    {
+        EBRReclaimer ebr(kThreads);
+        test_concurrent_disjoint("EBR", ebr, kThreads);
+        ebr.drain();
+        assert(ebr.unreclaimed_count() == 0);
+    }
+    {
+        EBRReclaimer ebr(kThreads);
+        test_workload_mix("EBR", "Read-heavy (90/5/5)", ebr, kThreads, 90, 5);
+        ebr.drain();
+    }
+    {
+        EBRReclaimer ebr(kThreads);
+        test_workload_mix("EBR", "Balanced (50/25/25)", ebr, kThreads, 50, 25);
+        ebr.drain();
+    }
+    {
+        EBRReclaimer ebr(kThreads);
+        test_workload_mix("EBR", "Write-heavy (10/45/45)", ebr, kThreads, 10, 45);
+        ebr.drain();
+    }
+
+    test_ebr_stalled_thread();
+}
+
+} // namespace
 
 int main()
 {
-    test_leaky_basic();
-    test_leaky_concurrent_inserts();
-    test_leaky_statistics();
+    run_hp_tests();
+    run_ebr_tests();
 
-    test_hp_basic();
-    test_hp_concurrent_inserts();
-    test_hp_concurrent_stress();
-
-    std::cout << "\nAll reclaimer tests passed\n";
-
+    std::cout << "\nAll Harris-Michael HP and EBR tests passed\n";
     return 0;
 }
