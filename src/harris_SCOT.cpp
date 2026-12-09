@@ -38,8 +38,6 @@ void HarrisSCOTList::clear_hazards(std::size_t tid)
         reclaimer_.unreserve(tid, i);
 }
 
-// Retire every node in an already-unlinked chain.
-// The successor is read before the current node is retired.
 void HarrisSCOTList::retire_chain(
     Node* first,
     Node* stop,
@@ -49,24 +47,17 @@ void HarrisSCOTList::retire_chain(
 
     while (curr != stop)
     {
-        std::uintptr_t link =
-            curr->next.load(std::memory_order_seq_cst);
+        // getUnmarked(curr->Next)
+        Node* next = tagged::ptr(
+            curr->next.load(std::memory_order_seq_cst));
 
-        Node* next = tagged::ptr(link);
-
+        // smr_retire(curr)
         reclaimer_.sched_for_reclaim(tid, curr);
 
         curr = next;
     }
 }
 
-// SCOT traversal.
-//
-// search = true:
-//     Optimistic read-only traversal. Does not unlink chains.
-//
-// search = false:
-//     Traversal may unlink an entire chain of marked nodes.
 HarrisSCOTList::Window HarrisSCOTList::find(
     int key,
     std::size_t tid,
@@ -78,132 +69,103 @@ retry:
 
     std::uintptr_t prev_next = 0;
 
-    std::atomic<std::uintptr_t>* prev_link =
-        &head_->next;
+    // prev points to the link leading to curr.
+    std::atomic<std::uintptr_t>* prev_link = &head_->next;
 
+    // curr = hp.protect(Head, Hp1)
     Node* curr = head_;
 
-    // HP1 protects current.
     reclaimer_.protect_ptr(tid, HP_CURR, curr);
 
-    // HP0 protects next.
+    // next = hp.protect(curr->Next, Hp0)
     std::uintptr_t next_link =
-        reclaimer_.try_reserve(
-            tid, HP_NEXT, curr->next);
+        reclaimer_.try_reserve(tid, HP_NEXT, curr->next);
 
-    for (;;)
+    while (curr != nullptr)
     {
         // ------------------------------------------
-        // Phase 1: Normal / safe traversal
+        // Safe traversal: curr->next is not marked.
         // ------------------------------------------
 
-        while (!tagged::marked(next_link))
+        if (!tagged::marked(next_link))
         {
             if (curr->key >= key)
-                goto cleanup;
+                break;
 
-            // Remember the exact tagged link from prev_link to the next node.
-            prev_next = next_link;
+            // Advance the predecessor.
             prev_link = &curr->next;
+            prev_next = next_link;
 
-            // HP3 protects the last safe predecessor.
+            // hp.dup(Hp1, Hp2)
+            // Protect the last safe predecessor.
             reclaimer_.protect_ptr(
                 tid, HP_LAST_SAFE, curr);
 
-            // Advance to next.
-            curr = tagged::ptr(next_link);
-
+            // hp.dup(Hp0, Hp3)
+            // Protect the first node after it.
             reclaimer_.protect_ptr(
-                tid, HP_CURR, curr);
-
-            next_link =
-                reclaimer_.try_reserve(
-                    tid, HP_NEXT, curr->next);
+                tid,
+                HP_FIRST_UNSAFE,
+                tagged::ptr(next_link));
         }
-
-        // ------------------------------------------
-        // Phase 2: Dangerous zone
-        //
-        // curr is now the first logically deleted
-        // node in a chain, and prev_next holds the
-        // tagged pointer to curr in *prev_link.
-        // ------------------------------------------
-
-        reclaimer_.protect_ptr(
-            tid, HP_FIRST_UNSAFE, curr);
-
-        do
+        else
         {
-            // Move through the deleted chain.
-            curr = tagged::ptr(next_link);
+            // --------------------------------------
+            // Dangerous zone: curr is logically
+            // deleted.
+            //
+            // Verify the last safe predecessor still
+            // points to the first unsafe node.
+            // --------------------------------------
 
-            reclaimer_.protect_ptr(
-                tid, HP_CURR, curr);
-
-            next_link =
-                reclaimer_.try_reserve(
-                    tid, HP_NEXT, curr->next);
-
-            // Validate that the last safe predecessor
-            // still holds the same tagged link into the chain.
             std::uintptr_t observed =
-                prev_link->load(
-                    std::memory_order_seq_cst);
+                prev_link->load(std::memory_order_seq_cst);
 
             if (observed != prev_next)
-            {
-                prev_next = observed;
-                goto local_recovery;
-            }
+                goto retry;
+        }
 
-        } while (tagged::marked(next_link));
+        // curr = getUnmarked(next)
+        curr = tagged::ptr(next_link);
+
+        // hp.dup(Hp0, Hp1)
+        // Transfer protection from next to curr.
+        reclaimer_.protect_ptr(
+            tid, HP_CURR, curr);
+
+        // next = hp.protect(curr->Next, Hp0)
+        next_link =
+            reclaimer_.try_reserve(
+                tid, HP_NEXT, curr->next);
     }
 
-cleanup:
-
-    // Ensure curr itself is not logically deleted before returning.
-    if (tagged::marked(next_link))
-        goto retry;
-
-    // ------------------------------------------
-    // Remove an entire chain of marked nodes
-    // with one CAS.
-    // ------------------------------------------
+    // ----------------------------------------------
+    // Physically remove the entire deleted chain.
+    // Search() does not perform this cleanup.
+    // ----------------------------------------------
 
     if (!search &&
         prev_next != 0 &&
-        tagged::ptr(prev_next) != curr)
+        prev_next != tagged::raw(curr))
     {
         std::uintptr_t expected = prev_next;
 
+        // CAS(prev, prev_next, curr)
         if (!prev_link->compare_exchange_strong(
                 expected,
                 tagged::raw(curr),
                 std::memory_order_seq_cst,
                 std::memory_order_seq_cst))
         {
-            prev_next = expected;
-            goto local_recovery;
+            goto retry;
         }
 
-        // We successfully unlinked the chain.
-        // Only this successful CAS owner retires it.
+        // Successfully unlinked the deleted chain.
+        // Retire every node between prev_next and curr.
         retire_chain(
             tagged::ptr(prev_next),
             curr,
             tid);
-    }
-    else if (!search && prev_next != 0)
-    {
-        // Confirm *prev_link still points to curr without a concurrent change.
-        std::uintptr_t observed =
-            prev_link->load(std::memory_order_seq_cst);
-
-        if (tagged::marked(observed) || tagged::ptr(observed) != curr)
-        {
-            prev_next = observed;
-            goto local_recovery;
-        }
     }
 
     return {
@@ -211,67 +173,6 @@ cleanup:
         curr,
         next_link
     };
-
-local_recovery:
-
-    // The predecessor link changed while traversing
-    // the dangerous zone or unlinking a chain.
-    //
-    // Recover by protecting the new target and
-    // validating the link again.
-
-    for (;;)
-    {
-        std::uintptr_t observed =
-            prev_link->load(
-                std::memory_order_seq_cst);
-
-        // The last safe predecessor was also deleted.
-        // Restart from the head.
-        if (tagged::marked(observed))
-            goto retry;
-
-        Node* candidate = tagged::ptr(observed);
-
-        // Publish before validating the source link.
-        reclaimer_.protect_ptr(
-            tid, HP_FIRST_UNSAFE, candidate);
-
-        if (prev_link->load(
-                std::memory_order_seq_cst) == observed)
-        {
-            prev_next = observed;
-            curr = candidate;
-            reclaimer_.protect_ptr(
-                tid, HP_CURR, curr);
-            break;
-        }
-    }
-
-    next_link =
-        reclaimer_.try_reserve(
-            tid, HP_NEXT, curr->next);
-
-    // Resume the dangerous-zone traversal.
-    while (tagged::marked(next_link))
-    {
-        curr = tagged::ptr(next_link);
-
-        reclaimer_.protect_ptr(
-            tid, HP_CURR, curr);
-
-        next_link =
-            reclaimer_.try_reserve(
-                tid, HP_NEXT, curr->next);
-
-        if (prev_link->load(
-                std::memory_order_seq_cst) != prev_next)
-        {
-            goto local_recovery;
-        }
-    }
-
-    goto cleanup;
 }
 
 // --------------------------------------------------

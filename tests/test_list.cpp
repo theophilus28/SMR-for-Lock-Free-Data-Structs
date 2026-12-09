@@ -204,7 +204,7 @@ int main()
     run_hp_suite<HarrisList>("Harris", kDefaultRequiredSlots);
     run_ebr_suite<HarrisList>("Harris", kDefaultRequiredSlots);
 
-    // run_scot_hp_suite();
+    run_scot_hp_suite();
 
     std::cout << "\nAll basic and concurrent tests passed\n";
     return 0;
