@@ -169,62 +169,19 @@ bool HarrisMichaelList::remove(int key, std::size_t tid)
     }
 }
 
-bool HarrisMichaelList::contains(int key, std::size_t tid) {
+bool HarrisMichaelList::contains(int key, std::size_t tid)
+{
     if (key == std::numeric_limits<int>::min() ||
         key == std::numeric_limits<int>::max())
         return false;
 
     reclaimer_.op_begin(tid);
 
-retry:
-    // Clear any hazard pointers left from a previous attempt.
-    reclaimer_.unreserve(tid, 0);
-    reclaimer_.unreserve(tid, 1);
-    reclaimer_.unreserve(tid, 2);
+    auto window = find(key, tid);
 
-    Node* pred = head_;  // Sentinel is never reclaimed.
-
-    std::size_t pred_slot = 0;
-    std::size_t curr_slot = 1;
-    std::size_t succ_slot = 2;
-
-    // Protect the first node.
-    auto curr_link =
-        reclaimer_.try_reserve(tid, curr_slot, pred->next);
-
-    Node* curr = tagged::ptr(curr_link);
-
-    while (curr->key < key) {
-        // Protect the next node before advancing.
-        auto succ_link =
-            reclaimer_.try_reserve(tid, succ_slot, curr->next);
-
-        Node* succ = tagged::ptr(succ_link);
-
-        // Make sure curr is still reachable from pred.
-        if (pred->next.load(std::memory_order_seq_cst)
-            != tagged::raw(curr)) {
-            goto retry;
-        }
-
-        // Advance the traversal and rotate hazard pointer slots.
-        pred = curr;
-
-        const std::size_t old_pred_slot = pred_slot;
-        pred_slot = curr_slot;
-
-        curr = succ;
-        curr_slot = succ_slot;
-        succ_slot = old_pred_slot;
-    }
-
-    // Check that the node exists and has not been logically deleted.
-    const auto curr_next =
-        curr->next.load(std::memory_order_seq_cst);
-
-    const bool found =
-        curr->key == key && !tagged::marked(curr_next);
+    const bool found = (window.curr->key == key);
 
     reclaimer_.op_end(tid);
+
     return found;
 }
