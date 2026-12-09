@@ -4,6 +4,7 @@
 #include "hazard_pointer.hpp"
 #include "harris_michael.hpp"
 #include "harris_SCOT.hpp"
+#include "harris.hpp"
 #include "node.hpp"
 
 #include <atomic>
@@ -504,7 +505,7 @@ int main(int argc, char *argv[])
         std::cerr
             << "Usage:\n"
             << "benchmark_stalled "
-            << "<leaky|ebr|hp|scot> "
+            << "<leaky|ebr|hp|harris|scot> "
             << "<threads> "
             << "<duration_seconds> "
             << "[sample_interval_ms] "
@@ -570,7 +571,6 @@ int main(int argc, char *argv[])
         if (scheme == "scot")
         {
             HPReclaimer reclaimer(num_contexts);
-
             HarrisSCOTList list(reclaimer);
 
             run_stalled_benchmark(
@@ -585,16 +585,27 @@ int main(int argc, char *argv[])
                 4,
                 stall_enabled);
         }
+        else if (scheme == "harris")
+        {
+            HPReclaimer reclaimer(num_contexts);
+            HarrisList list(reclaimer);
 
-        // ----------------------------------------------
-        // Harris-Michael
-        // ----------------------------------------------
-
+            run_stalled_benchmark(
+                list,
+                reclaimer,
+                scheme,
+                num_threads,
+                duration_seconds,
+                sample_interval_ms,
+                key_range,
+                seed,
+                3,
+                stall_enabled);
+        }
         else
         {
-            auto reclaimer = make_reclaimer(
-                scheme,
-                num_contexts);
+            auto reclaimer =
+                make_reclaimer(scheme, num_contexts);
 
             HarrisMichaelList list(*reclaimer);
 

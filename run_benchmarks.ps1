@@ -1,4 +1,4 @@
-$schemes = @("leaky", "ebr", "hp", "scot")
+$schemes = @("leaky", "ebr", "hp", "harris", "scot")
 $threads = @(1, 2, 4, 8)
 $workloads = @("read-heavy", "balanced", "write-heavy")
 

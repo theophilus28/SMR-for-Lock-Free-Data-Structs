@@ -4,6 +4,7 @@
 #include "hazard_pointer.hpp"
 #include "harris_michael.hpp"
 #include "harris_SCOT.hpp"
+#include "harris.hpp"
 #include "node.hpp"
 
 #include <atomic>
@@ -356,7 +357,7 @@ int main(int argc, char *argv[])
         std::cerr
             << "Usage:\n"
             << "benchmark "
-            << "<leaky|ebr|hp|scot> "
+            << "<leaky|ebr|hp|harris|scot> "
             << "<threads> "
             << "<ops_per_thread> "
             << "<read-heavy|balanced|write-heavy> "
@@ -404,20 +405,12 @@ int main(int argc, char *argv[])
         // One additional thread context is needed
         // for main-thread list initialization.
 
-        const std::size_t num_contexts =
-            num_threads + 1;
-
-        // ----------------------------------------------
-        // SCOT: Original Harris list + hazard pointers
-        // ----------------------------------------------
+        const std::size_t num_contexts = num_threads + 1;
 
         if (scheme == "scot")
         {
             HPReclaimer reclaimer(num_contexts);
-
             HarrisSCOTList list(reclaimer);
-
-            constexpr std::size_t reservation_slots = 4;
 
             run_benchmark(
                 list,
@@ -428,22 +421,30 @@ int main(int argc, char *argv[])
                 ops_per_thread,
                 key_range,
                 seed,
-                reservation_slots);
+                4);
         }
+        else if (scheme == "harris")
+        {
+            HPReclaimer reclaimer(num_contexts);
+            HarrisList list(reclaimer);
 
-        // ----------------------------------------------
-        // Harris-Michael: Leaky, EBR, or HP
-        // ----------------------------------------------
-
+            run_benchmark(
+                list,
+                reclaimer,
+                scheme,
+                workload_name,
+                num_threads,
+                ops_per_thread,
+                key_range,
+                seed,
+                3);
+        }
         else
         {
-            auto reclaimer = make_reclaimer(
-                scheme,
-                num_contexts);
+            auto reclaimer =
+                make_reclaimer(scheme, num_contexts);
 
             HarrisMichaelList list(*reclaimer);
-
-            constexpr std::size_t reservation_slots = 3;
 
             run_benchmark(
                 list,
@@ -454,7 +455,7 @@ int main(int argc, char *argv[])
                 ops_per_thread,
                 key_range,
                 seed,
-                reservation_slots);
+                3);
         }
 
         return 0;
