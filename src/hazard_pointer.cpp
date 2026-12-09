@@ -155,3 +155,18 @@ void HPReclaimer::reclaim_pending(std::size_t tid)
         }
     }
 }
+
+void HPReclaimer::protect_ptr(
+    std::size_t tid,
+    std::size_t slot,
+    Node* node)
+{
+    if (tid >= contexts.size() || !contexts[tid])
+        throw std::logic_error("Thread not registered");
+
+    if (slot >= contexts[tid]->num)
+        throw std::out_of_range("Invalid hazard pointer slot");
+
+    contexts[tid]->reservations[slot].store(
+        node, std::memory_order_seq_cst);
+}

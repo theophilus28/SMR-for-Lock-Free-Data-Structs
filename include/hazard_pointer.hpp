@@ -42,6 +42,7 @@ public:
                                const std::atomic<std::uintptr_t> &link) override;
     void unreserve(std::size_t, std::size_t) override;
     void sched_for_reclaim(std::size_t, Node *) override;
+    void protect_ptr(std::size_t tid, std::size_t slot, Node* node);
 
     std::size_t retired_count() const
     {

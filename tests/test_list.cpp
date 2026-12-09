@@ -1,6 +1,7 @@
 #include "epoch_based.hpp"
 #include "harris_michael.hpp"
 #include "hazard_pointer.hpp"
+#include "harris_SCOT.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -368,6 +369,7 @@ void run_ebr_tests()
 }
 
 } // namespace
+
 
 int main()
 {
