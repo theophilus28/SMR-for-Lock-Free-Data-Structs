@@ -1,8 +1,13 @@
+
 #include "harris_SCOT.hpp"
 
 #include <stdexcept>
 
-HarrisSCOTList::HarrisSCOTList(HPReclaimer& r)
+// --------------------------------------------------
+// CONSTRUCTOR
+// --------------------------------------------------
+
+HarrisSCOTList::HarrisSCOTList(HPReclaimer &r)
     : reclaimer_(r)
 {
     tail_ = new Node(std::numeric_limits<int>::max());
@@ -13,50 +18,81 @@ HarrisSCOTList::HarrisSCOTList(HPReclaimer& r)
         std::memory_order_relaxed);
 }
 
+// --------------------------------------------------
+// DESTRUCTOR
+// --------------------------------------------------
+
 HarrisSCOTList::~HarrisSCOTList()
 {
-    // All worker threads must have stopped before destruction.
-    Node* curr = head_;
+    // All worker threads must have stopped.
+    Node *curr = head_;
 
     while (curr)
     {
-        Node* next = tagged::ptr(
+        Node *next = tagged::ptr(
             curr->next.load(std::memory_order_relaxed));
 
         delete curr;
-
-        if (!next)
-            break;
-
         curr = next;
     }
 }
 
+// --------------------------------------------------
+// HAZARD POINTER HELPERS
+// --------------------------------------------------
+
 void HarrisSCOTList::clear_hazards(std::size_t tid)
 {
     for (std::size_t i = 0; i < HP_SLOTS; ++i)
+    {
         reclaimer_.unreserve(tid, i);
+    }
 }
 
+std::size_t HarrisSCOTList::free_slot(
+    std::size_t pred_slot,
+    std::size_t first_slot,
+    std::size_t curr_slot)
+{
+    for (std::size_t i = 0; i < HP_SLOTS; ++i)
+    {
+        if (i != pred_slot &&
+            i != first_slot &&
+            i != curr_slot)
+        {
+            return i;
+        }
+    }
+
+    throw std::logic_error(
+        "SCOT: No available hazard pointer slot");
+}
+
+// --------------------------------------------------
+// RETIRE A PHYSICALLY UNLINKED CHAIN
+// --------------------------------------------------
+
 void HarrisSCOTList::retire_chain(
-    Node* first,
-    Node* stop,
+    Node *first,
+    Node *stop,
     std::size_t tid)
 {
-    Node* curr = first;
+    Node *curr = first;
 
     while (curr != stop)
     {
-        // getUnmarked(curr->Next)
-        Node* next = tagged::ptr(
+        Node *next = tagged::ptr(
             curr->next.load(std::memory_order_seq_cst));
 
-        // smr_retire(curr)
         reclaimer_.sched_for_reclaim(tid, curr);
 
         curr = next;
     }
 }
+
+// --------------------------------------------------
+// FIND
+// --------------------------------------------------
 
 HarrisSCOTList::Window HarrisSCOTList::find(
     int key,
@@ -67,119 +103,198 @@ retry:
 
     clear_hazards(tid);
 
-    std::uintptr_t prev_next = 0;
+    // Last known safe predecessor.
+    Node *pred = head_;
 
-    // prev points to the link leading to curr.
-    std::atomic<std::uintptr_t>* prev_link = &head_->next;
+    // Dynamic hazard pointer roles.
+    std::size_t pred_slot = 0;
+    std::size_t first_slot = 1;
+    std::size_t curr_slot = 1;
 
-    // curr = hp.protect(Head, Hp1)
-    Node* curr = head_;
+    // The head sentinel is never reclaimed,
+    // so pred_slot does not initially need publication.
 
-    reclaimer_.protect_ptr(tid, HP_CURR, curr);
+    // Protect the first node after the predecessor.
+    std::uintptr_t prev_next =
+        reclaimer_.try_reserve(
+            tid,
+            first_slot,
+            pred->next);
 
-    // next = hp.protect(curr->Next, Hp0)
-    std::uintptr_t next_link =
-        reclaimer_.try_reserve(tid, HP_NEXT, curr->next);
+    Node *curr = tagged::ptr(prev_next);
 
-    while (curr != nullptr)
+    // Attempt to recover from the currently protected
+    // predecessor without restarting from the head.
+    auto local_recovery = [&]() -> bool
     {
+        // pred remains protected throughout recovery.
+        // Its key must precede the target.
+        if (pred->key >= key)
+        {
+            return false;
+        }
+
+        // Reuse a slot other than the predecessor slot.
+        const std::size_t recovery_slot =
+            (pred_slot + 1) % HP_SLOTS;
+
+        const std::uintptr_t observed =
+            reclaimer_.try_reserve(
+                tid,
+                recovery_slot,
+                pred->next);
+
+        // A marked predecessor cannot be used as
+        // a safe recovery point.
+        if (tagged::marked(observed))
+        {
+            return false;
+        }
+
+        Node *recovered = tagged::ptr(observed);
+
+        if (recovered == nullptr)
+        {
+            return false;
+        }
+
+        // Restart traversal immediately after pred.
+        prev_next = observed;
+        curr = recovered;
+
+        first_slot = recovery_slot;
+        curr_slot = recovery_slot;
+
+        return true;
+    };
+
+    for (;;)
+    {
+        if (curr == nullptr)
+        {
+            goto retry;
+        }
+
+        // Find a physical slot that does not protect
+        // pred, the first unsafe node, or curr.
+        const std::size_t next_slot =
+            free_slot(
+                pred_slot,
+                first_slot,
+                curr_slot);
+
+        // Publish the successor's hazard pointer.
+        const std::uintptr_t next_link =
+            reclaimer_.try_reserve(
+                tid,
+                next_slot,
+                curr->next);
+
+        Node *next = tagged::ptr(next_link);
+
+        // IMPORTANT:
+        // Validate the anchor AFTER reserving the
+        // successor, before advancing to it.
+        //
+        // This detects a concurrently detached chain.
+        if (pred->next.load(
+                std::memory_order_seq_cst) != prev_next)
+        {
+            if (local_recovery())
+            {
+                continue;
+            }
+
+            goto retry;
+        }
+
         // ------------------------------------------
-        // Safe traversal: curr->next is not marked.
+        // SAFE ZONE: current node is not marked.
         // ------------------------------------------
 
         if (!tagged::marked(next_link))
         {
             if (curr->key >= key)
-                break;
+            {
+                // A marked chain exists between pred
+                // and curr if prev_next != curr.
+                if (!search &&
+                    prev_next != tagged::raw(curr))
+                {
+                    std::uintptr_t expected = prev_next;
 
-            // Advance the predecessor.
-            prev_link = &curr->next;
+                    // Physically unlink the entire
+                    // marked chain.
+                    if (!pred->next.compare_exchange_strong(
+                            expected,
+                            tagged::raw(curr),
+                            std::memory_order_seq_cst,
+                            std::memory_order_seq_cst))
+                    {
+                        if (local_recovery())
+                        {
+                            continue;
+                        }
+
+                        goto retry;
+                    }
+
+                    // Only the successful unlinking
+                    // thread retires the detached chain.
+                    retire_chain(
+                        tagged::ptr(prev_next),
+                        curr,
+                        tid);
+                }
+
+                // pred and curr remain protected.
+                return {
+                    &pred->next,
+                    curr,
+                    next_link};
+            }
+
+            // Advance the safe predecessor.
+            //
+            // Instead of copying hazard pointers,
+            // rotate their logical roles.
+            pred = curr;
+            pred_slot = curr_slot;
+
             prev_next = next_link;
 
-            // hp.dup(Hp1, Hp2)
-            // Protect the last safe predecessor.
-            reclaimer_.protect_ptr(
-                tid, HP_LAST_SAFE, curr);
+            // The next node becomes both the first
+            // potentially unsafe node and current node.
+            first_slot = next_slot;
 
-            // hp.dup(Hp0, Hp3)
-            // Protect the first node after it.
-            reclaimer_.protect_ptr(
-                tid,
-                HP_FIRST_UNSAFE,
-                tagged::ptr(next_link));
+            curr = next;
+            curr_slot = next_slot;
         }
+
+        // ------------------------------------------
+        // DANGEROUS ZONE: current node is marked.
+        // ------------------------------------------
+
         else
         {
-            // --------------------------------------
-            // Dangerous zone: curr is logically
-            // deleted.
+            // Keep the predecessor and first unsafe
+            // node protected in their original slots.
             //
-            // Verify the last safe predecessor still
-            // points to the first unsafe node.
-            // --------------------------------------
-
-            std::uintptr_t observed =
-                prev_link->load(std::memory_order_seq_cst);
-
-            if (observed != prev_next)
-                goto retry;
+            // Advance curr using the already protected
+            // successor, without copying the pointer.
+            curr = next;
+            curr_slot = next_slot;
         }
-
-        // curr = getUnmarked(next)
-        curr = tagged::ptr(next_link);
-
-        // hp.dup(Hp0, Hp1)
-        // Transfer protection from next to curr.
-        reclaimer_.protect_ptr(
-            tid, HP_CURR, curr);
-
-        // next = hp.protect(curr->Next, Hp0)
-        next_link =
-            reclaimer_.try_reserve(
-                tid, HP_NEXT, curr->next);
     }
-
-    // ----------------------------------------------
-    // Physically remove the entire deleted chain.
-    // Search() does not perform this cleanup.
-    // ----------------------------------------------
-
-    if (!search &&
-        prev_next != 0 &&
-        prev_next != tagged::raw(curr))
-    {
-        std::uintptr_t expected = prev_next;
-
-        // CAS(prev, prev_next, curr)
-        if (!prev_link->compare_exchange_strong(
-                expected,
-                tagged::raw(curr),
-                std::memory_order_seq_cst,
-                std::memory_order_seq_cst))
-        {
-            goto retry;
-        }
-
-        // Successfully unlinked the deleted chain.
-        // Retire every node between prev_next and curr.
-        retire_chain(
-            tagged::ptr(prev_next),
-            curr,
-            tid);
-    }
-
-    return {
-        prev_link,
-        curr,
-        next_link
-    };
 }
 
 // --------------------------------------------------
 // INSERT
 // --------------------------------------------------
 
-bool HarrisSCOTList::insert(int key, std::size_t tid)
+bool HarrisSCOTList::insert(
+    int key,
+    std::size_t tid)
 {
     if (key == std::numeric_limits<int>::min() ||
         key == std::numeric_limits<int>::max())
@@ -189,18 +304,20 @@ bool HarrisSCOTList::insert(int key, std::size_t tid)
 
     reclaimer_.op_begin(tid);
 
-    Node* fresh = new Node(key);
+    Node *fresh = new Node(key);
 
     for (;;)
     {
         Window window = find(key, tid, false);
 
-        Node* curr = window.curr;
+        Node *curr = window.curr;
 
         if (curr->key == key)
         {
             delete fresh;
+
             reclaimer_.op_end(tid);
+
             return false;
         }
 
@@ -218,10 +335,12 @@ bool HarrisSCOTList::insert(int key, std::size_t tid)
                 std::memory_order_seq_cst))
         {
             reclaimer_.op_end(tid);
+
             return true;
         }
 
-        // The window changed. Retry.
+        // Window changed. Retry with the same
+        // allocated node.
     }
 }
 
@@ -229,7 +348,9 @@ bool HarrisSCOTList::insert(int key, std::size_t tid)
 // REMOVE
 // --------------------------------------------------
 
-bool HarrisSCOTList::remove(int key, std::size_t tid)
+bool HarrisSCOTList::remove(
+    int key,
+    std::size_t tid)
 {
     if (key == std::numeric_limits<int>::min() ||
         key == std::numeric_limits<int>::max())
@@ -243,11 +364,12 @@ bool HarrisSCOTList::remove(int key, std::size_t tid)
     {
         Window window = find(key, tid, false);
 
-        Node* curr = window.curr;
+        Node *curr = window.curr;
 
         if (curr->key != key)
         {
             reclaimer_.op_end(tid);
+
             return false;
         }
 
@@ -256,7 +378,9 @@ bool HarrisSCOTList::remove(int key, std::size_t tid)
             curr->next.load(std::memory_order_seq_cst);
 
         if (tagged::marked(next))
+        {
             continue;
+        }
 
         if (!curr->next.compare_exchange_strong(
                 next,
@@ -267,7 +391,7 @@ bool HarrisSCOTList::remove(int key, std::size_t tid)
             continue;
         }
 
-        // Attempt to physically unlink curr.
+        // Best-effort physical deletion.
         std::uintptr_t expected =
             tagged::raw(curr);
 
@@ -281,6 +405,7 @@ bool HarrisSCOTList::remove(int key, std::size_t tid)
         }
 
         reclaimer_.op_end(tid);
+
         return true;
     }
 }
@@ -289,7 +414,9 @@ bool HarrisSCOTList::remove(int key, std::size_t tid)
 // CONTAINS
 // --------------------------------------------------
 
-bool HarrisSCOTList::contains(int key, std::size_t tid)
+bool HarrisSCOTList::contains(
+    int key,
+    std::size_t tid)
 {
     if (key == std::numeric_limits<int>::min() ||
         key == std::numeric_limits<int>::max())
@@ -299,15 +426,17 @@ bool HarrisSCOTList::contains(int key, std::size_t tid)
 
     reclaimer_.op_begin(tid);
 
-    // Read-only optimistic traversal.
+    // Read-only traversal. Do not physically
+    // unlink marked chains.
     Window window = find(key, tid, true);
 
-    Node* curr = window.curr;
+    Node *curr = window.curr;
 
-    bool found =
+    const bool found =
         curr->key == key &&
         !tagged::marked(
-            curr->next.load(std::memory_order_seq_cst));
+            curr->next.load(
+                std::memory_order_seq_cst));
 
     reclaimer_.op_end(tid);
 

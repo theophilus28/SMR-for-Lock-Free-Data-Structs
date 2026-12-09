@@ -1,25 +1,27 @@
-
 #include "reclaimer.hpp"
 #include "leaky.hpp"
 #include "epoch_based.hpp"
 #include "hazard_pointer.hpp"
 #include "harris_michael.hpp"
+#include "harris_SCOT.hpp"
 #include "node.hpp"
 
-#include <iostream>
-#include <iomanip>
-#include <vector>
-#include <thread>
 #include <atomic>
 #include <chrono>
-#include <random>
-#include <memory>
-#include <string>
-#include <stdexcept>
-#include <limits>
 #include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
 
-// Workload configuration
+// --------------------------------------------------
+// Workload definitions
+// --------------------------------------------------
+
 struct Workload
 {
     int contains_percent;
@@ -30,54 +32,334 @@ struct Workload
 Workload get_workload(const std::string &name)
 {
     if (name == "read-heavy")
-    {
         return {90, 5, 5};
-    }
 
     if (name == "balanced")
-    {
         return {50, 25, 25};
-    }
 
     if (name == "write-heavy")
-    {
         return {10, 45, 45};
-    }
 
-    throw std::invalid_argument("Unknown workload: " + name);
+    throw std::invalid_argument(
+        "Unknown workload: " + name);
 }
 
-// Construct the selected reclamation scheme
+// --------------------------------------------------
+// Reclaimer factory for Harris-Michael
+// --------------------------------------------------
+
 std::unique_ptr<Reclaimer> make_reclaimer(
     const std::string &scheme,
     std::size_t num_threads)
 {
     if (scheme == "leaky")
-    {
         return std::make_unique<LeakyReclaimer>();
-    }
 
     if (scheme == "ebr")
-    {
-        return std::make_unique<EBRReclaimer>(num_threads);
-    }
+        return std::make_unique<EBRReclaimer>(
+            num_threads);
 
     if (scheme == "hp")
-    {
-        return std::make_unique<HPReclaimer>(num_threads);
-    }
+        return std::make_unique<HPReclaimer>(
+            num_threads);
 
     throw std::invalid_argument(
         "Unknown reclamation scheme: " + scheme);
 }
+
+// --------------------------------------------------
+// Shared benchmark function
+// --------------------------------------------------
+
+template <typename ListType, typename ReclaimerType>
+void run_benchmark(
+    ListType &list,
+    ReclaimerType &reclaimer,
+    const std::string &scheme,
+    const std::string &workload_name,
+    std::size_t num_threads,
+    std::size_t ops_per_thread,
+    int key_range,
+    unsigned int seed,
+    std::size_t reservation_slots)
+{
+    const Workload workload =
+        get_workload(workload_name);
+
+    const std::size_t main_tid = num_threads;
+
+    // Register all worker threads and the main thread.
+    // Registration is completed before workers start.
+
+    for (std::size_t tid = 0;
+         tid <= num_threads;
+         ++tid)
+    {
+        reclaimer.register_thread(
+            tid,
+            reservation_slots);
+    }
+
+    // --------------------------------------------------
+    // Initialize the list to approximately 50% occupancy
+    // --------------------------------------------------
+
+    for (int key = 0; key < key_range; key += 2)
+    {
+        list.insert(key, main_tid);
+    }
+
+    // --------------------------------------------------
+    // Thread synchronization
+    // --------------------------------------------------
+
+    std::atomic<std::size_t> ready{0};
+    std::atomic<std::size_t> finished{0};
+    std::atomic<bool> start{false};
+
+    std::vector<std::thread> workers;
+    workers.reserve(num_threads);
+
+    // --------------------------------------------------
+    // Create worker threads
+    // --------------------------------------------------
+
+    for (std::size_t tid = 0;
+         tid < num_threads;
+         ++tid)
+    {
+        workers.emplace_back([&, tid]()
+                             {
+            // Each thread receives a reproducible
+            // random number generator.
+
+            std::seed_seq seed_sequence{
+                seed,
+                static_cast<unsigned int>(tid)
+            };
+
+            std::mt19937 rng(seed_sequence);
+
+            std::uniform_int_distribution<int>
+                key_dist(0, key_range - 1);
+
+            std::uniform_int_distribution<int>
+                op_dist(0, 99);
+
+            ready.fetch_add(
+                1,
+                std::memory_order_release
+            );
+
+            // Wait until all workers are ready.
+
+            while (!start.load(
+                std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+
+            // ------------------------------------------
+            // Execute workload
+            // ------------------------------------------
+
+            for (std::size_t i = 0;
+                 i < ops_per_thread;
+                 ++i)
+            {
+                const int key = key_dist(rng);
+                const int op = op_dist(rng);
+
+                if (op < workload.contains_percent)
+                {
+                    list.contains(key, tid);
+                }
+                else if (
+                    op < workload.contains_percent
+                       + workload.insert_percent)
+                {
+                    list.insert(key, tid);
+                }
+                else
+                {
+                    list.remove(key, tid);
+                }
+            }
+
+            finished.fetch_add(
+                1,
+                std::memory_order_release
+            ); });
+    }
+
+    // --------------------------------------------------
+    // Start timing
+    // --------------------------------------------------
+
+    while (ready.load(std::memory_order_acquire) != num_threads)
+    {
+        std::this_thread::yield();
+    }
+
+    const auto start_time =
+        std::chrono::steady_clock::now();
+
+    start.store(
+        true,
+        std::memory_order_release);
+
+    // Wait for all workers to finish.
+
+    while (finished.load(std::memory_order_acquire) != num_threads)
+    {
+        std::this_thread::yield();
+    }
+
+    const auto end_time =
+        std::chrono::steady_clock::now();
+
+    // Join all worker threads.
+
+    for (auto &worker : workers)
+    {
+        worker.join();
+    }
+
+    // --------------------------------------------------
+    // Calculate performance statistics
+    // --------------------------------------------------
+
+    const double elapsed_seconds =
+        std::chrono::duration<double>(
+            end_time - start_time)
+            .count();
+
+    const std::uint64_t total_ops =
+        static_cast<std::uint64_t>(num_threads) * ops_per_thread;
+
+    const double throughput =
+        static_cast<double>(total_ops) / elapsed_seconds;
+
+    // --------------------------------------------------
+    // Collect memory reclamation statistics
+    // --------------------------------------------------
+
+    const std::size_t retired =
+        reclaimer.retired_count();
+
+    const std::size_t reclaimed =
+        reclaimer.reclaimed_count();
+
+    const std::size_t unreclaimed =
+        reclaimer.unreclaimed_count();
+
+    const std::size_t peak_unreclaimed =
+        reclaimer.peak_unreclaimed();
+
+    const std::size_t peak_bytes =
+        peak_unreclaimed * sizeof(Node);
+
+    // --------------------------------------------------
+    // Print results
+    // --------------------------------------------------
+
+    std::cout << std::fixed
+              << std::setprecision(6);
+
+    std::cout
+        << "\nBenchmark Results\n"
+        << "-----------------------------\n"
+        << "Scheme: " << scheme << '\n'
+        << "Workload: " << workload_name << '\n'
+        << "Threads: " << num_threads << '\n'
+        << "Reservation slots: "
+        << reservation_slots << '\n'
+        << "Operations per thread: "
+        << ops_per_thread << '\n'
+        << "Total operations: "
+        << total_ops << '\n'
+        << "Key range: " << key_range << '\n'
+        << "Seed: " << seed << '\n'
+        << "Elapsed seconds: "
+        << elapsed_seconds << '\n'
+        << "Throughput (ops/sec): "
+        << throughput << '\n'
+        << "Retired nodes: "
+        << retired << '\n'
+        << "Reclaimed nodes: "
+        << reclaimed << '\n'
+        << "Unreclaimed nodes: "
+        << unreclaimed << '\n'
+        << "Peak unreclaimed nodes: "
+        << peak_unreclaimed << '\n'
+        << "Peak unreclaimed bytes: "
+        << peak_bytes << '\n';
+
+    // --------------------------------------------------
+    // Print CSV output
+    // --------------------------------------------------
+
+    std::cout
+        << "\nCSV_HEADER,"
+        << "scheme,"
+        << "workload,"
+        << "threads,"
+        << "ops_per_thread,"
+        << "total_ops,"
+        << "key_range,"
+        << "seed,"
+        << "elapsed_seconds,"
+        << "throughput,"
+        << "retired,"
+        << "reclaimed,"
+        << "unreclaimed,"
+        << "peak_unreclaimed,"
+        << "peak_bytes\n";
+
+    std::cout
+        << "CSV,"
+        << scheme << ','
+        << workload_name << ','
+        << num_threads << ','
+        << ops_per_thread << ','
+        << total_ops << ','
+        << key_range << ','
+        << seed << ','
+        << elapsed_seconds << ','
+        << throughput << ','
+        << retired << ','
+        << reclaimed << ','
+        << unreclaimed << ','
+        << peak_unreclaimed << ','
+        << peak_bytes << '\n';
+
+    // --------------------------------------------------
+    // Unregister all threads after collecting statistics
+    // --------------------------------------------------
+
+    for (std::size_t tid = 0;
+         tid <= num_threads;
+         ++tid)
+    {
+        reclaimer.unregister_thread(tid);
+    }
+}
+
+// --------------------------------------------------
+// Main
+// --------------------------------------------------
 
 int main(int argc, char *argv[])
 {
     if (argc < 5 || argc > 7)
     {
         std::cerr
-            << "Usage: benchmark <scheme> <threads> "
-            << "<ops_per_thread> <workload> "
+            << "Usage:\n"
+            << "benchmark "
+            << "<leaky|ebr|hp|scot> "
+            << "<threads> "
+            << "<ops_per_thread> "
+            << "<read-heavy|balanced|write-heavy> "
             << "[key_range] [seed]\n";
 
         return 1;
@@ -85,10 +367,9 @@ int main(int argc, char *argv[])
 
     try
     {
-        // Parse command-line arguments
         const std::string scheme = argv[1];
 
-        const std::size_t nthreads =
+        const std::size_t num_threads =
             std::stoull(argv[2]);
 
         const std::size_t ops_per_thread =
@@ -97,250 +378,93 @@ int main(int argc, char *argv[])
         const std::string workload_name = argv[4];
 
         const int key_range =
-            argc > 5 ? std::stoi(argv[5]) : 1024;
+            argc >= 6
+                ? std::stoi(argv[5])
+                : 1024;
 
         const unsigned int seed =
-            argc > 6 ? std::stoul(argv[6]) : 42;
+            argc >= 7
+                ? static_cast<unsigned int>(
+                      std::stoul(argv[6]))
+                : 42;
 
-        if (nthreads == 0 ||
+        if (num_threads == 0 ||
             ops_per_thread == 0 ||
-            key_range < 2 ||
-            nthreads == std::numeric_limits<std::size_t>::max() ||
-            ops_per_thread >
-                std::numeric_limits<std::size_t>::max() / nthreads)
+            key_range <= 0)
         {
             throw std::invalid_argument(
-                "Invalid benchmark parameters");
+                "Threads, operations, and key range "
+                "must be positive.");
         }
 
-        const Workload workload =
-            get_workload(workload_name);
+        // Validate workload before creating threads.
 
-        // One additional thread ID for initialization
-        auto reclaimer =
-            make_reclaimer(scheme, nthreads + 1);
+        get_workload(workload_name);
 
-        HarrisMichaelList list(*reclaimer);
+        // One additional thread context is needed
+        // for main-thread list initialization.
 
-        constexpr std::size_t reservation_slots = 3;
+        const std::size_t num_contexts =
+            num_threads + 1;
 
-        const std::size_t main_tid = nthreads;
+        // ----------------------------------------------
+        // SCOT: Original Harris list + hazard pointers
+        // ----------------------------------------------
 
-        // Register all threads before concurrent operations
-        for (std::size_t tid = 0; tid <= nthreads; ++tid)
+        if (scheme == "scot")
         {
-            reclaimer->register_thread(
-                tid, reservation_slots);
+            HPReclaimer reclaimer(num_contexts);
+
+            HarrisSCOTList list(reclaimer);
+
+            constexpr std::size_t reservation_slots = 4;
+
+            run_benchmark(
+                list,
+                reclaimer,
+                scheme,
+                workload_name,
+                num_threads,
+                ops_per_thread,
+                key_range,
+                seed,
+                reservation_slots);
         }
 
-        // Populate approximately half of the key space
-        for (int key = 0; key < key_range; key += 2)
+        // ----------------------------------------------
+        // Harris-Michael: Leaky, EBR, or HP
+        // ----------------------------------------------
+
+        else
         {
-            list.insert(key, main_tid);
-        }
+            auto reclaimer = make_reclaimer(
+                scheme,
+                num_contexts);
 
-        // Synchronization for benchmark timing
-        std::atomic<std::size_t> ready{0};
-        std::atomic<std::size_t> finished{0};
-        std::atomic<bool> start{false};
+            HarrisMichaelList list(*reclaimer);
 
-        std::vector<std::thread> workers;
-        workers.reserve(nthreads);
+            constexpr std::size_t reservation_slots = 3;
 
-        // Create worker threads
-        for (std::size_t tid = 0; tid < nthreads; ++tid)
-        {
-            workers.emplace_back([&, tid]()
-                                 {
-
-                // Independent, reproducible random stream
-                std::seed_seq thread_seed{
-                    seed,
-                    static_cast<unsigned int>(tid)
-                };
-
-                std::mt19937 rng(thread_seed);
-
-                std::uniform_int_distribution<int>
-                    key_dist(0, key_range - 1);
-
-                std::uniform_int_distribution<int>
-                    op_dist(0, 99);
-
-                // Signal that initialization is complete
-                ready.fetch_add(1);
-
-                // Wait for benchmark to begin
-                while (!start.load()) {
-                    std::this_thread::yield();
-                }
-
-                for (std::size_t i = 0;
-                     i < ops_per_thread; ++i) {
-
-                    const int key = key_dist(rng);
-                    const int op = op_dist(rng);
-
-                    if (op < workload.contains_percent) {
-                        list.contains(key, tid);
-                    }
-                    else if (
-                        op < workload.contains_percent +
-                             workload.insert_percent
-                    ) {
-                        list.insert(key, tid);
-                    }
-                    else {
-                        list.remove(key, tid);
-                    }
-                }
-
-                // Signal that timed operations are complete
-                finished.fetch_add(1); });
-        }
-
-        // Wait until every worker is ready
-        while (ready.load() < nthreads)
-        {
-            std::this_thread::yield();
-        }
-
-        // Start timing
-        const auto start_time =
-            std::chrono::steady_clock::now();
-
-        start.store(true);
-
-        // Wait for all operations to finish
-        while (finished.load() < nthreads)
-        {
-            std::this_thread::yield();
-        }
-
-        const auto end_time =
-            std::chrono::steady_clock::now();
-
-        // Join workers outside the timed region
-        for (auto &worker : workers)
-        {
-            worker.join();
-        }
-
-        // Calculate performance statistics
-        const double elapsed =
-            std::chrono::duration<double>(
-                end_time - start_time)
-                .count();
-
-        const std::size_t total_ops =
-            nthreads * ops_per_thread;
-
-        const double throughput =
-            static_cast<double>(total_ops) / elapsed;
-
-        // Collect memory statistics before teardown
-        const std::size_t retired =
-            reclaimer->retired_count();
-
-        const std::size_t reclaimed =
-            reclaimer->reclaimed_count();
-
-        const std::size_t unreclaimed =
-            reclaimer->unreclaimed_count();
-
-        const std::size_t peak_unreclaimed =
-            reclaimer->peak_unreclaimed();
-
-        const std::size_t peak_bytes =
-            peak_unreclaimed * sizeof(Node);
-
-        // Print benchmark results
-        std::cout << std::fixed << std::setprecision(6);
-
-        std::cout << "\n===== Benchmark Results =====\n";
-
-        std::cout << "Scheme:              "
-                  << scheme << '\n';
-
-        std::cout << "Workload:            "
-                  << workload_name << '\n';
-
-        std::cout << "Threads:             "
-                  << nthreads << '\n';
-
-        std::cout << "Operations/thread:   "
-                  << ops_per_thread << '\n';
-
-        std::cout << "Total operations:    "
-                  << total_ops << '\n';
-
-        std::cout << "Key range:           "
-                  << key_range << '\n';
-
-        std::cout << "Seed:                "
-                  << seed << '\n';
-
-        std::cout << "Elapsed seconds:     "
-                  << elapsed << '\n';
-
-        std::cout << "Throughput (ops/s):  "
-                  << throughput << '\n';
-
-        std::cout << "Retired nodes:       "
-                  << retired << '\n';
-
-        std::cout << "Reclaimed nodes:     "
-                  << reclaimed << '\n';
-
-        std::cout << "Unreclaimed nodes:   "
-                  << unreclaimed << '\n';
-
-        std::cout << "Peak unreclaimed:    "
-                  << peak_unreclaimed << '\n';
-
-        std::cout << "Peak bytes:          "
-                  << peak_bytes << '\n';
-
-        std::cout << "Peak memory (KiB):   "
-                  << peak_bytes / 1024.0 << '\n';
-
-        // Machine-readable output for plotting
-        std::cout << "\nCSV_HEADER,"
-                  << "scheme,workload,threads,"
-                  << "ops_per_thread,total_ops,"
-                  << "key_range,seed,elapsed_seconds,"
-                  << "throughput,retired,reclaimed,"
-                  << "unreclaimed,peak_unreclaimed,"
-                  << "peak_bytes\n";
-
-        std::cout << "CSV,"
-                  << scheme << ','
-                  << workload_name << ','
-                  << nthreads << ','
-                  << ops_per_thread << ','
-                  << total_ops << ','
-                  << key_range << ','
-                  << seed << ','
-                  << elapsed << ','
-                  << throughput << ','
-                  << retired << ','
-                  << reclaimed << ','
-                  << unreclaimed << ','
-                  << peak_unreclaimed << ','
-                  << peak_bytes << '\n';
-
-        // Cleanup outside the measured region
-        for (std::size_t tid = 0; tid <= nthreads; ++tid)
-        {
-            reclaimer->unregister_thread(tid);
+            run_benchmark(
+                list,
+                *reclaimer,
+                scheme,
+                workload_name,
+                num_threads,
+                ops_per_thread,
+                key_range,
+                seed,
+                reservation_slots);
         }
 
         return 0;
     }
     catch (const std::exception &e)
     {
-        std::cerr << "Benchmark error: "
-                  << e.what() << '\n';
+        std::cerr
+            << "Benchmark error: "
+            << e.what()
+            << '\n';
 
         return 1;
     }

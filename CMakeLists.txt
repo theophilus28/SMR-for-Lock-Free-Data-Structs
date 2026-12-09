@@ -30,6 +30,13 @@ target_link_libraries(test_list PRIVATE smr)
 add_executable(benchmark benchmarks/benchmark.cpp)
 target_link_libraries(benchmark PRIVATE smr)
 
+add_executable(benchmark_stalled
+    benchmarks/benchmark_stalled.cpp
+)
+target_link_libraries(benchmark_stalled
+    PRIVATE smr
+)
+
 enable_testing()
 add_test(NAME list_test COMMAND test_list)
 
