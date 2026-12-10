@@ -5,7 +5,7 @@
 
 struct Node;
 
-// Thread contexts will later hold EBR epoch state or hazard-pointer slots.
+/* General Reclaimer Interface: Leaky, HP, and EBR will implement this */
 class Reclaimer
 {
 public:

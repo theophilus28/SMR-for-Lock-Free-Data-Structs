@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-
+/* Harris w/ SCOT Interface */
 class HarrisSCOTList
 {
 private:

@@ -5,7 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
-
+/* Original Harris Interface */
 class HarrisList {
 public:
     explicit HarrisList(Reclaimer& reclaimer);

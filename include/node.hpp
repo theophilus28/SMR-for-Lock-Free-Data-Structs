@@ -2,7 +2,7 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
-
+/* Node Interface */
 struct alignas(8) Node {
     int key;
     std::atomic<std::uintptr_t> next{0};

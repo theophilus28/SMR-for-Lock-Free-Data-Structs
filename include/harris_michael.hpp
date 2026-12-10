@@ -2,7 +2,7 @@
 #include "node.hpp"
 #include "reclaimer.hpp"
 #include <cstddef>
-
+/* HarrisMichael List Interface*/
 class HarrisMichaelList {
 public:
     explicit HarrisMichaelList(Reclaimer& reclaimer);

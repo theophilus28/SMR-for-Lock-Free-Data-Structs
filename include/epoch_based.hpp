@@ -7,7 +7,7 @@
 #include <deque>
 #include <memory>
 #include <vector>
-
+/* EBR header*/
 // Nonblocking counter-snapshot variant of Chapter 19, Fig. 19.8.
 class EBRReclaimer final : public Reclaimer
 {

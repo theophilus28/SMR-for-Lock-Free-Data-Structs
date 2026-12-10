@@ -7,7 +7,7 @@
 #include <mutex>
 #include <atomic>
 #include <cstddef>
-
+/* Hazard Pointer header file, establishes thread context and mantains counts for reclaimed nodes */
 class HPReclaimer final : public Reclaimer
 {
 

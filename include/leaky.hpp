@@ -1,6 +1,6 @@
 #pragma once
 #include "reclaimer.hpp"
-
+/* Leaky Interface, methods are primarily no-ops */
 class LeakyReclaimer final : public Reclaimer
 {
 public:
